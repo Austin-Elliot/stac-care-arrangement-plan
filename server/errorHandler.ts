@@ -14,6 +14,10 @@ function shouldQuiet404(request: Request, status: number): boolean {
   return QUIET_404_PATH_PREFIXES.some((prefix) => request.originalUrl?.startsWith(prefix));
 }
 
+function isApiRequest(request: Request): boolean {
+  return request.originalUrl?.startsWith('/api/') || request.path?.startsWith('/api/');
+}
+
 export default function createErrorHandler() {
   return (error: HTTPError | AppError | Error, request: Request, response: Response, _next: NextFunction): void => {
     const { production } = config;
@@ -29,6 +33,35 @@ export default function createErrorHandler() {
       logger.debug(`404 for '${request.originalUrl}' (suppressed)`);
     } else {
       logger.error(`Error handling request for '${request.originalUrl}'`, error);
+    }
+
+    if (isApiRequest(request)) {
+      const code =
+        error instanceof AppError
+          ? error.code
+          : status === 404
+            ? 'NOT_FOUND'
+            : status === 401
+              ? 'UNAUTHORIZED'
+              : status === 403
+                ? 'FORBIDDEN'
+                : 'INTERNAL_SERVER_ERROR';
+
+      const isOperational = error instanceof AppError ? error.isOperational : status < 500;
+      const message =
+        production && !isOperational
+          ? 'Internal server error'
+          : error.message || 'An unexpected error occurred';
+
+      response.status(status).json({
+        error: {
+          code,
+          message,
+          status,
+          ...(!production && error.stack ? { stack: error.stack } : {}),
+        },
+      });
+      return;
     }
 
     response.locals.status = production ? undefined : status;
