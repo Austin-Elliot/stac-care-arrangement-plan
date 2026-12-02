@@ -47,19 +47,17 @@ export default function createErrorHandler() {
                 ? 'FORBIDDEN'
                 : 'INTERNAL_SERVER_ERROR';
 
-      const isOperational = error instanceof AppError ? error.isOperational : status < 500;
-      const message =
-        production && !isOperational
-          ? 'Internal server error'
-          : error.message || 'An unexpected error occurred';
+      const isOperational =
+        error instanceof AppError ||
+        (typeof (error as { isOperational?: boolean })?.isOperational === 'boolean' &&
+          Boolean((error as { isOperational?: boolean }).isOperational));
+
+      const message = isOperational && error instanceof Error && error.message
+        ? error.message
+        : 'An unexpected error occurred';
 
       response.status(status).json({
-        error: {
-          code,
-          message,
-          status,
-          ...(!production && error.stack ? { stack: error.stack } : {}),
-        },
+        error: message,
       });
       return;
     }
@@ -78,9 +76,9 @@ export default function createErrorHandler() {
     return status === 404
       ? response.render('pages/errors/notFound', { title: request.__('errors.notFound.title') })
       : response.render('pages/errors/generic', {
-          production,
-          errorPage: request.originalUrl,
-          title: production ? request.__('errors.generic.title') : error.message,
-        });
+        production,
+        errorPage: request.originalUrl,
+        title: production ? request.__('errors.generic.title') : error.message,
+      });
   };
 }
