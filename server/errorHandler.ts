@@ -58,6 +58,7 @@ export default function createErrorHandler() {
 
       response.status(status).json({
         error: message,
+        code,
       });
       return;
     }
