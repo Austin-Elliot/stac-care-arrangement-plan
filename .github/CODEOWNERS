@@ -1,0 +1,6 @@
+# STAc simulation: every change needs a review from the team. Pipeline and deployment changes also need the tech lead.
+*                    @stac-cap/team
+/.github/            @stac-cap/team @stac-cap/tech-lead
+/Dockerfile          @stac-cap/team @stac-cap/tech-lead
+/server/config.ts    @stac-cap/team @stac-cap/tech-lead
+/server/middleware/  @stac-cap/team @stac-cap/tech-lead

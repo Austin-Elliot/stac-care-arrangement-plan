@@ -1,12 +1,24 @@
 name: 'Environment deploy'
 
+# STAc simulation: promotes an image into an environment and waits until that environment is serving it.
+#
+# Each environment has its own image repository and App Runner service. App Runner deploys whatever the `live` tag
+# in that repository points at, so deploying is: copy the image from the previous environment (same digest), move
+# `live`, then poll /health until it reports this commit. The role used can only write to this environment's
+# repository, and only a job running in this GitHub environment can assume it.
+
 on:
   workflow_call:
     inputs:
       environment:
         required: true
         type: string
-      registry:
+      source_environment:
+        description: 'Where the image is promoted from. Empty for development, which deploys the build.'
+        required: false
+        type: string
+        default: ''
+      image_tag:
         required: true
         type: string
 
@@ -14,76 +26,59 @@ jobs:
   deploy_environment:
     name: 'Deploy'
     runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
+    timeout-minutes: 25
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.SERVICE_URL }}
     permissions:
-      contents: write
-    env:
-      KUBE_NAMESPACE: ${{ secrets.KUBE_NAMESPACE }}
-
+      id-token: write
+      contents: read
     steps:
-      - name: 'Checkout repository'
-        uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
+      - name: 'Configure AWS credentials'
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-west-2
 
-      - name: 'Inject environment variables'
+      - name: 'Log into ECR'
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: 'Promote the image'
         env:
-          TPL_PATH: 'deploy/${{ inputs.environment }}'
-          ECR_URL: ${{ inputs.registry }}/${{ vars.ECR_REPOSITORY }}
-          IMAGE_TAG: 'node-${{ github.sha }}'
-          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
-          BETA_ACCESS_PASSWORDS: ${{ secrets.BETA_ACCESS_PASSWORDS }}
-          HASH_SECRET: ${{ secrets.HASH_SECRET }}
-          ONE_LOGIN_CLIENT_ID: ${{ secrets.ONE_LOGIN_CLIENT_ID }}
-          ONE_LOGIN_PRIVATE_KEY: ${{ secrets.ONE_LOGIN_PRIVATE_KEY }}
-          BUILD_NUMBER: ${{ github.run_number }}/${{ github.run_attempt }}
-          GIT_REF: ${{ github.sha }}
-          GIT_BRANCH: ${{ github.ref_name }}
-          BASIC_AUTH_USER: ${{ secrets.BASIC_AUTH_USER }}
-          BASIC_AUTH_PASS: ${{ secrets.BASIC_AUTH_PASS }}
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          PREFIX: ${{ vars.ECR_PREFIX }}
+          TARGET: ${{ inputs.environment }}
+          SOURCE: ${{ inputs.source_environment || inputs.environment }}
+          TAG: ${{ inputs.image_tag }}
         run: |
-          ## - - - - - - - - - -
-          ## Basic Auth  - - - -
-          ## - - - - - - - - - -
-          BASIC_AUTH_BASE64=""
-          
-          ## Prevent errors when basic auth isn't used
-          ## Nb.the BASIC_AUTH_USER secret in GH production environment should
-          ## be set to `no-basic-auth` if not being used
-          
-          if [ "$BASIC_AUTH_USER" != "no-basic-auth" ]; then
-            BASIC_AUTH_BASE64=$(htpasswd -nbm "$BASIC_AUTH_USER" "$BASIC_AUTH_PASS" | base64 -w 0)
-          fi
-          
-          export BASIC_AUTH_BASE64
+          set -euo pipefail
+          src="$REGISTRY/$PREFIX/$SOURCE:$TAG"
+          dst="$REGISTRY/$PREFIX/$TARGET"
+          # Copies the manifest as it is, so the digest in every environment is the one that was tested.
+          docker buildx imagetools create --tag "$dst:$TAG" --tag "$dst:live" "$src"
+          src_digest=$(aws ecr describe-images --repository-name "$PREFIX/$SOURCE" --image-ids imageTag="$TAG" --query 'imageDetails[0].imageDigest' --output text)
+          dst_digest=$(aws ecr describe-images --repository-name "$PREFIX/$TARGET" --image-ids imageTag=live --query 'imageDetails[0].imageDigest' --output text)
+          echo "source $src_digest"
+          echo "target $dst_digest"
+          if [ "$src_digest" != "$dst_digest" ]; then echo "::error::Promoted image digest differs from the source"; exit 1; fi
 
-          ## - - - - - - - - - - -
-          ## Perform find/replace
-          ## - - - - - - - - - - -
-
-          ## Perform find/replace
-          for file in "$TPL_PATH"/*.tpl.yml; do
-            < "$file" envsubst > "${file%.tpl.yml}.yaml"
+      - name: 'Wait for the environment to serve this commit'
+        env:
+          SERVICE_URL: ${{ vars.SERVICE_URL }}
+          SERVICE_ARN: ${{ vars.APPRUNNER_SERVICE_ARN }}
+          EXPECTED: ${{ inputs.image_tag }}
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 90); do
+            got=$(curl -fsS --max-time 5 "$SERVICE_URL/health" | jq -r '.gitHash // empty' || true)
+            if [ "$got" = "$EXPECTED" ]; then
+              echo "Serving $EXPECTED after $((i * 10))s"
+              exit 0
+            fi
+            echo "Waiting: serving '${got:-nothing}', want $EXPECTED"
+            sleep 10
           done
-
-          ## Remove template files before apply
-          rm "$TPL_PATH"/*.tpl.yml
-
-      - name: 'Authenticate to the cluster'
-        env:
-          KUBE_CERT: ${{ secrets.KUBE_CERT }}
-          KUBE_TOKEN: ${{ secrets.KUBE_TOKEN }}
-          KUBE_CLUSTER: ${{ secrets.KUBE_CLUSTER }}
-        run: |
-          echo "${KUBE_CERT}" > ca.crt
-          kubectl config set-cluster ${KUBE_CLUSTER} --certificate-authority=./ca.crt --server=https://${KUBE_CLUSTER}
-          kubectl config set-credentials deploy-user --token=${KUBE_TOKEN}
-          kubectl config set-context ${KUBE_CLUSTER} --cluster=${KUBE_CLUSTER} --user=deploy-user --namespace=${KUBE_NAMESPACE}
-          kubectl config use-context ${KUBE_CLUSTER}
-
-      - name: 'Delete stale ingress (one-time fix for redirect extraction)'
-        if: inputs.environment == 'production'
-        run: |
-          kubectl delete ingress ${KUBE_NAMESPACE}-ingress -n ${KUBE_NAMESPACE} --ignore-not-found
-
-      - name: 'Apply manifest files'
-        run: |
-          kubectl apply -f deploy/${{ inputs.environment }} -n ${KUBE_NAMESPACE}
+          echo "::error::The environment did not start serving $EXPECTED within 15 minutes"
+          aws apprunner list-operations --service-arn "$SERVICE_ARN" --max-results 5 || true
+          exit 1

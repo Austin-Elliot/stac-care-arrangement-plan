@@ -1,0 +1,65 @@
+name: 'Release pipeline'
+
+# STAc simulation: every merge to main goes to development and staging automatically. Production waits for a
+# reviewer in the production GitHub environment, which is how the team's release approval is recorded.
+
+on:
+  push:
+    branches: ['main']
+  workflow_dispatch:
+
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  validate:
+    name: 'Validate'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/validation.yml
+
+  image:
+    name: 'Build & Push Image'
+    needs: [validate]
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/build-push-image.yml
+
+  deploy_development:
+    name: 'Deploy to development'
+    needs: [image]
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: development
+      image_tag: ${{ needs.image.outputs.image_tag }}
+
+  deploy_staging:
+    name: 'Deploy to staging'
+    needs: [image, deploy_development]
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      source_environment: development
+      image_tag: ${{ needs.image.outputs.image_tag }}
+
+  deploy_production:
+    name: 'Deploy to production'
+    needs: [image, deploy_staging]
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: production
+      source_environment: staging
+      image_tag: ${{ needs.image.outputs.image_tag }}

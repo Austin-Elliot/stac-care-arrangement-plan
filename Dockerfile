@@ -50,6 +50,12 @@ COPY --from=build --chown=appuser:appgroup \
 COPY --from=build --chown=appuser:appgroup \
         /app/node_modules ./node_modules
 
+# STAc: version baked into the image
+ARG GIT_REF=unknown
+ARG GIT_BRANCH=unknown
+ARG BUILD_NUMBER=unknown
+ENV GIT_REF=$GIT_REF GIT_BRANCH=$GIT_BRANCH BUILD_NUMBER=$BUILD_NUMBER
+
 USER 2000
 
 CMD [ "npm", "start" ]
